@@ -1,0 +1,107 @@
+name: Build 73 Windows EXE
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Auto-unzip 73-pc.zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $zip = ""
+          if (Test-Path "73-pc.zip") {
+            $zip = "73-pc.zip"
+          } else {
+            $found = Get-ChildItem -Path . -Filter "*.zip" -Recurse -Depth 2 | Where-Object { $_.Name -notmatch "android" } | Select-Object -First 1
+            if ($found) { $zip = $found.FullName }
+          }
+          if (-not $zip -or -not (Test-Path $zip)) {
+            throw "ERROR: No 73-pc.zip found in repository."
+          }
+          Write-Host "Unzipping $zip into _app/ ..."
+          if (Test-Path "_app") { Remove-Item -Recurse -Force "_app" }
+          New-Item -ItemType Directory -Path "_app" | Out-Null
+          Expand-Archive -Path $zip -DestinationPath "_app" -Force
+          if (-not (Test-Path "_app/opentrader/package.json")) {
+            $inner = Get-ChildItem -Path "_app" -Filter "package.json" -Recurse -Depth 4 | Where-Object { $_.Directory.Name -eq "opentrader" } | Select-Object -First 1
+            if ($inner) {
+              $root = $inner.Directory.Parent.FullName
+              Move-Item -Path $root -Destination "_app_flat"
+              Remove-Item -Recurse -Force "_app"
+              Move-Item -Path "_app_flat" -Destination "_app"
+            }
+          }
+          if (-not (Test-Path "_app/opentrader/package.json")) { throw "Missing opentrader/package.json after unzip" }
+          if (-not (Test-Path "_app/opentrader/src-tauri/tauri.conf.json")) { throw "Missing src-tauri/tauri.conf.json after unzip" }
+          if (-not (Test-Path "_app/lightweight-charts-drawing")) { throw "Missing lightweight-charts-drawing after unzip" }
+          Write-Host "Unzipped successfully."
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: _app/opentrader/package-lock.json
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: _app/opentrader/src-tauri
+
+      - name: Install dependencies
+        working-directory: _app/opentrader
+        run: npm ci --no-audit --no-fund
+
+      - name: Build 73 Windows EXE (NSIS Installer + Portable)
+        working-directory: _app/opentrader
+        env:
+          NODE_OPTIONS: --max-old-space-size=6144
+        run: npx tauri build --bundles nsis
+
+      - name: Collect EXE deliverables
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $setup = Get-ChildItem -Path "_app/opentrader/src-tauri/target/release/bundle/nsis" -Filter "*.exe" | Select-Object -First 1
+          $portable = "_app/opentrader/src-tauri/target/release/app73.exe"
+          if (-not $setup) { throw "NSIS setup EXE not found" }
+          Copy-Item $setup.FullName -Destination "./73-Setup.exe" -Force
+          if (Test-Path $portable) {
+            Copy-Item $portable -Destination "./73-Portable.exe" -Force
+          }
+          Get-Item "./73-*.exe" | Select-Object Name, Length
+
+      - name: Upload Windows EXE artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: 73-windows-exe
+          path: |
+            73-Setup.exe
+            73-Portable.exe
+          retention-days: 30
+
+      - name: Publish GitHub Release (direct PC download)
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: pc-build-${{ github.run_number }}
+          name: "73 PC (Windows EXE) — Build #${{ github.run_number }}"
+          body: "Standalone Windows desktop build of **73** (`73-Setup.exe` installer and `73-Portable.exe`). Built with Tauri v2 + WebView2."
+          files: |
+            73-Setup.exe
+            73-Portable.exe
